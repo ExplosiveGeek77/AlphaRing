@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -179,31 +180,79 @@ static void swap_from(const char* file_name, std::initializer_list<SwapRange> ra
     }
 }
 
-// playlist.txt: one round per line, "map.bin, gametype.bin". Lines starting with # are ignored.
+// playlist.txt: one entry per line, "map.bin, gametype.bin[, rounds=N|playlist][, time=N]".
+// A gametype file that does not exist (for example "lobby") keeps the lobby's gametype.
 static std::atomic<size_t> s_round{0};
 static std::atomic<bool> s_round_played{false};
+
+//PARSE_BEGIN
+struct Entry {
+    std::string map, gametype;
+    int rounds = -1; // -1 leaves the value alone, 0 means one per playlist entry
+    int time = -1;   // minutes, 0 is unlimited
+};
+
+static std::string trim(const std::string& text) {
+    const char* blank = " \t\r";
+    size_t first = text.find_first_not_of(blank);
+    if (first == std::string::npos) return std::string();
+    return text.substr(first, text.find_last_not_of(blank) - first + 1);
+}
+
+static std::vector<Entry> read_playlist(std::istream& list) {
+    std::vector<Entry> entries;
+    for (std::string line; std::getline(list, line);) {
+        line = trim(line);
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> fields;
+        std::stringstream parts(line);
+        for (std::string part; std::getline(parts, part, ',');) fields.push_back(trim(part));
+        if (fields.size() < 2) continue;
+        Entry entry{fields[0], fields[1]};
+        for (size_t f = 2; f < fields.size(); ++f) {
+            size_t equals = fields[f].find('=');
+            if (equals == std::string::npos) continue;
+            std::string key = trim(fields[f].substr(0, equals));
+            std::string value = trim(fields[f].substr(equals + 1));
+            bool number = !value.empty() && value.size() < 4 && value.find_first_not_of("0123456789") == std::string::npos;
+            int n = number ? std::stoi(value) : -1;
+            if (key == "rounds" && value == "playlist") entry.rounds = 0;
+            else if (key == "rounds" && n >= 1 && n <= 30) entry.rounds = n;
+            else if (key == "time" && n >= 0 && n <= 60) entry.time = n;
+        }
+        entries.push_back(entry);
+    }
+    return entries;
+}
+//PARSE_END
+
+// Offsets found by changing one setting at a time and comparing captures.
+static constexpr size_t kTimeLimitOffset = 0x5BE;
+static constexpr size_t kRoundLimitOffset = 0x5BF;
+
+static void write_setting(size_t offset, int value) {
+    char byte = (char)value;
+    SIZE_T written = 0;
+    char* live = (char*)&(*g_ppGameGlobal)->game_data;
+    BOOL ok = WriteProcessMemory(GetCurrentProcess(), live + offset, &byte, 1, &written);
+    LOG_INFO("[Playlist] setting 0x{:X} = {}: {}", offset, value, ok ? "written" : "failed");
+}
 
 static void apply_playlist() {
     if (!g_ppGameGlobal || !*g_ppGameGlobal || (*g_ppGameGlobal)->current_game != CGameGlobal::HaloReach) return;
     std::ifstream list(AlphaRing::Filesystem::ModuleFile("playlist.txt"));
-    std::vector<std::pair<std::string, std::string>> rounds;
-    auto trim = [](std::string text) {
-        const char* blank = " \t\r";
-        size_t first = text.find_first_not_of(blank);
-        if (first == std::string::npos) return std::string();
-        return text.substr(first, text.find_last_not_of(blank) - first + 1);
-    };
-    for (std::string line; std::getline(list, line);) {
-        size_t comma = line.find(',');
-        if (trim(line).rfind("#", 0) == 0 || comma == std::string::npos) continue;
-        rounds.emplace_back(trim(line.substr(0, comma)), trim(line.substr(comma + 1)));
-    }
-    if (rounds.empty()) return;
-    size_t index = s_round % rounds.size();
-    LOG_INFO("[Playlist] round {} of {}", index + 1, rounds.size());
-    swap_from(rounds[index].first.c_str(),
+    std::vector<Entry> entries = read_playlist(list);
+    if (entries.empty()) return;
+    size_t index = s_round % entries.size();
+    const Entry& entry = entries[index];
+    LOG_INFO("[Playlist] entry {} of {}", index + 1, entries.size());
+    swap_from(entry.map.c_str(),
               {{0x10, 0x18}, {0x306, 0x308}, {0x1D310, 0x1D328}, {0x1D334, 0x1D338}, {0x1D5BC, 0x1D5C4}});
-    swap_from(rounds[index].second.c_str(), {{0x314, 0xED00}, {0x1CF68, 0x1D0D4}});
+    swap_from(entry.gametype.c_str(), {{0x314, 0xED00}, {0x1CF68, 0x1D0D4}});
+    // Overrides go last so they win over the saved gametype.
+    if (entry.rounds == 0) write_setting(kRoundLimitOffset, entries.size() > 30 ? 30 : (int)entries.size());
+    if (entry.rounds > 0) write_setting(kRoundLimitOffset, entry.rounds);
+    if (entry.time >= 0) write_setting(kTimeLimitOffset, entry.time);
 }
 
 void CGameManager::set_state(CGameManager *self, eState state) {
