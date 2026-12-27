@@ -5,6 +5,11 @@
 #include "mcc/settings/MenuSettings.h"
 #include "log/MatchLog.h"
 #include "mcc/splitscreen/Splitscreen.h"
+#include "filesystem/Filesystem.h"
+
+#include <atomic>
+#include <fstream>
+#include <vector>
 
 #include <cstdio>
 #include <guiddef.h>
@@ -131,10 +136,32 @@ int CGameManager::get_index(__int64 xuid) {
     return 0;
 }
 
+// Playlist research probe: saves a copy of CGameGlobal::game_data next to the DLL.
+static void dump_game_data(const char* stage) {
+    static std::atomic<int> s_count{0};
+    if (!g_ppGameGlobal || !*g_ppGameGlobal) {
+        LOG_INFO("[Probe] {}: no GameGlobal", stage);
+        return;
+    }
+    std::vector<char> copy(sizeof(CGameGlobal::GameData));
+    SIZE_T read = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), &(*g_ppGameGlobal)->game_data, copy.data(), copy.size(), &read)) {
+        LOG_INFO("[Probe] {}: read failed", stage);
+        return;
+    }
+    char name[96];
+    snprintf(name, sizeof(name), "probe_%llu_%02d_%s.bin",
+             (unsigned long long)GetTickCount64(), s_count++, stage);
+    std::ofstream(AlphaRing::Filesystem::ModuleFile(name), std::ios::binary).write(copy.data(), read);
+    LOG_INFO("[Probe] wrote {}", name);
+}
+
 void CGameManager::set_state(CGameManager *self, eState state) {
     static std::atomic<int> s_last_state{-1};
-    if (s_last_state.exchange((int)state) != (int)state)
+    if (s_last_state.exchange((int)state) != (int)state) {
         MATCH_LOG("set_state {} (caller {})", (int)state, AlphaRing::MatchLog::Describe(_ReturnAddress()));
+        if (state == Running) dump_game_data("running");
+    }
     track_state(state);
     return ppOriginal.set_state(self, state);
 }
@@ -265,6 +292,7 @@ char __fastcall CGameManager::game_setup(CGameManager* self, void* a2) {
     log_match_settings("game_setup before");
     char result = ppOriginal.game_setup(self, a2);
     MATCH_LOG("game_setup original returned {}", (int)result);
+    dump_game_data("setup");
     if (!ShouldThrottleApply()) {
         apply_profiles();
         apply_menu_settings();
