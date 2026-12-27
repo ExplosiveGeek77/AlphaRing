@@ -9,6 +9,8 @@
 
 #include <atomic>
 #include <fstream>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <cstdio>
@@ -139,6 +141,8 @@ int CGameManager::get_index(__int64 xuid) {
 // Playlist research probe: saves a copy of CGameGlobal::game_data next to the DLL.
 static void dump_game_data(const char* stage) {
     static std::atomic<int> s_count{0};
+    // Dumps are only written while a file called capture.on sits next to the DLL.
+    if (!std::ifstream(AlphaRing::Filesystem::ModuleFile("capture.on"))) return;
     if (!g_ppGameGlobal || !*g_ppGameGlobal) {
         LOG_INFO("[Probe] {}: no GameGlobal", stage);
         return;
@@ -175,11 +179,46 @@ static void swap_from(const char* file_name, std::initializer_list<SwapRange> ra
     }
 }
 
+// playlist.txt: one round per line, "map.bin, gametype.bin". Lines starting with # are ignored.
+static std::atomic<size_t> s_round{0};
+static std::atomic<bool> s_round_played{false};
+
+static void apply_playlist() {
+    if (!g_ppGameGlobal || !*g_ppGameGlobal || (*g_ppGameGlobal)->current_game != CGameGlobal::HaloReach) return;
+    std::ifstream list(AlphaRing::Filesystem::ModuleFile("playlist.txt"));
+    std::vector<std::pair<std::string, std::string>> rounds;
+    auto trim = [](std::string text) {
+        const char* blank = " \t\r";
+        size_t first = text.find_first_not_of(blank);
+        if (first == std::string::npos) return std::string();
+        return text.substr(first, text.find_last_not_of(blank) - first + 1);
+    };
+    for (std::string line; std::getline(list, line);) {
+        size_t comma = line.find(',');
+        if (trim(line).rfind("#", 0) == 0 || comma == std::string::npos) continue;
+        rounds.emplace_back(trim(line.substr(0, comma)), trim(line.substr(comma + 1)));
+    }
+    if (rounds.empty()) return;
+    size_t index = s_round % rounds.size();
+    LOG_INFO("[Playlist] round {} of {}", index + 1, rounds.size());
+    swap_from(rounds[index].first.c_str(),
+              {{0x10, 0x18}, {0x306, 0x308}, {0x1D310, 0x1D328}, {0x1D334, 0x1D338}, {0x1D5BC, 0x1D5C4}});
+    swap_from(rounds[index].second.c_str(), {{0x314, 0xED00}, {0x1CF68, 0x1D0D4}});
+}
+
 void CGameManager::set_state(CGameManager *self, eState state) {
     static std::atomic<int> s_last_state{-1};
     if (s_last_state.exchange((int)state) != (int)state) {
         MATCH_LOG("set_state {} (caller {})", (int)state, AlphaRing::MatchLog::Describe(_ReturnAddress()));
-        if (state == Running) dump_game_data("running");
+        if (state == Running) {
+            s_round_played = true;
+            dump_game_data("running");
+        }
+        // Move on once a match that actually ran is closed. In match restarts keep the same round.
+        if ((state == Exit || state == Exiting) && s_round_played.exchange(false)) {
+            ++s_round;
+            LOG_INFO("[Playlist] match closed, next round queued");
+        }
     }
     track_state(state);
     return ppOriginal.set_state(self, state);
@@ -309,8 +348,7 @@ char __fastcall CGameManager::game_setup(CGameManager* self, void* a2) {
     AlphaRing::MatchLog::NewMatch();
     MATCH_LOG("game_setup enter (caller {})", AlphaRing::MatchLog::Describe(_ReturnAddress()));
     log_match_settings("game_setup before");
-    swap_from("swap_gametype.bin", {{0x314, 0xED00}, {0x1CF68, 0x1D0D4}});
-    swap_from("swap_map.bin", {{0x10, 0x18}, {0x306, 0x308}, {0x1D310, 0x1D328}, {0x1D334, 0x1D338}, {0x1D5BC, 0x1D5C4}});
+    apply_playlist();
     char result = ppOriginal.game_setup(self, a2);
     MATCH_LOG("game_setup original returned {}", (int)result);
     dump_game_data("setup");
