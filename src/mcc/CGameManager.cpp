@@ -156,21 +156,22 @@ static void dump_game_data(const char* stage) {
     LOG_INFO("[Probe] wrote {}", name);
 }
 
-// Playlist research: copies the gametype ranges of swap_gametype.bin (a saved probe) over game_data.
-static void swap_gametype() {
-    std::ifstream file(AlphaRing::Filesystem::ModuleFile("swap_gametype.bin"), std::ios::binary);
+// Playlist research: copies ranges of a saved probe over game_data, if that file is next to the DLL.
+struct SwapRange { size_t begin, end; };
+
+static void swap_from(const char* file_name, std::initializer_list<SwapRange> ranges) {
+    std::ifstream file(AlphaRing::Filesystem::ModuleFile(file_name), std::ios::binary);
     if (!file || !g_ppGameGlobal || !*g_ppGameGlobal) return;
     std::vector<char> donor((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     if (donor.size() != sizeof(CGameGlobal::GameData)) {
-        LOG_INFO("[Swap] wrong file size {}", donor.size());
+        LOG_INFO("[Swap] {}: wrong file size {}", file_name, donor.size());
         return;
     }
     char* live = (char*)&(*g_ppGameGlobal)->game_data;
-    const size_t ranges[][2] = {{0x314, 0xED00}, {0x1CF68, 0x1D0D4}};
     for (auto& r : ranges) {
         SIZE_T written = 0;
-        BOOL ok = WriteProcessMemory(GetCurrentProcess(), live + r[0], donor.data() + r[0], r[1] - r[0], &written);
-        LOG_INFO("[Swap] 0x{:X} to 0x{:X}: {}", r[0], r[1], ok ? "written" : "failed");
+        BOOL ok = WriteProcessMemory(GetCurrentProcess(), live + r.begin, donor.data() + r.begin, r.end - r.begin, &written);
+        LOG_INFO("[Swap] {} 0x{:X} to 0x{:X}: {}", file_name, r.begin, r.end, ok ? "written" : "failed");
     }
 }
 
@@ -308,7 +309,8 @@ char __fastcall CGameManager::game_setup(CGameManager* self, void* a2) {
     AlphaRing::MatchLog::NewMatch();
     MATCH_LOG("game_setup enter (caller {})", AlphaRing::MatchLog::Describe(_ReturnAddress()));
     log_match_settings("game_setup before");
-    swap_gametype();
+    swap_from("swap_gametype.bin", {{0x314, 0xED00}, {0x1CF68, 0x1D0D4}});
+    swap_from("swap_map.bin", {{0x10, 0x18}, {0x306, 0x308}, {0x1D310, 0x1D328}, {0x1D334, 0x1D338}, {0x1D5BC, 0x1D5C4}});
     char result = ppOriginal.game_setup(self, a2);
     MATCH_LOG("game_setup original returned {}", (int)result);
     dump_game_data("setup");
